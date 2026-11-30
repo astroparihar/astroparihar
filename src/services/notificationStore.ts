@@ -487,15 +487,27 @@ export const useNotificationStore = create<NotificationStoreState>((set, get) =>
         setupFcmTokenRefreshListener();
 
         // 2. Obtain Native Device Push Token
-        // On iOS: Notifications.getDevicePushTokenAsync() yields Apple's raw 64-char APNs hex token,
-        // which cannot be sent to directly via Firebase Admin SDK.
-        // We use @react-native-firebase/messaging to retrieve the genuine FCM registration token (~140+ chars).
+        let rawDevToken = '';
+        try {
+          const devToken = await Notifications.getDevicePushTokenAsync();
+          if (typeof devToken?.data === 'string') {
+            rawDevToken = devToken.data;
+            nativeToken = devToken.data;
+          }
+        } catch (err) {
+          console.warn('[notifications] getDevicePushTokenAsync unavailable:', err);
+        }
+
+        // On iOS: Notifications.getDevicePushTokenAsync() yields Apple's raw 64-char APNs hex token.
+        // We supply it to Firebase Messaging via setAPNSToken() and retrieve the genuine FCM registration token (~140+ chars).
         if (Platform.OS === 'ios') {
           try {
             const messaging = require('@react-native-firebase/messaging').default;
-            const isRegistered = messaging().isDeviceRegisteredForRemoteMessages;
-            if (!isRegistered) {
+            if (!messaging().isDeviceRegisteredForRemoteMessages) {
               await messaging().registerDeviceForRemoteMessages();
+            }
+            if (rawDevToken && rawDevToken.length === 64) {
+              await messaging().setAPNSToken(rawDevToken);
             }
             const fcmToken = await messaging().getToken();
             if (typeof fcmToken === 'string' && fcmToken.length >= 80) {
@@ -503,18 +515,6 @@ export const useNotificationStore = create<NotificationStoreState>((set, get) =>
             }
           } catch (err) {
             console.warn('[notifications] iOS FCM messaging().getToken error:', err);
-          }
-        }
-
-        // Fallback for Android (which returns FCM token via Expo) or if Firebase is not linked
-        if (!nativeToken) {
-          try {
-            const devToken = await Notifications.getDevicePushTokenAsync();
-            if (typeof devToken?.data === 'string') {
-              nativeToken = devToken.data;
-            }
-          } catch (err) {
-            console.warn('[notifications] getDevicePushTokenAsync unavailable:', err);
           }
         }
       }
