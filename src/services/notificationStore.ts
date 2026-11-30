@@ -264,6 +264,47 @@ function syncAppBadge(count: number) {
   Notifications.setBadgeCountAsync(Math.max(0, count)).catch(() => {});
 }
 
+let fcmTokenRefreshConfigured = false;
+
+function setupFcmTokenRefreshListener() {
+  if (fcmTokenRefreshConfigured || Platform.OS === 'web') return;
+  try {
+    const messaging = require('@react-native-firebase/messaging').default;
+    messaging().onTokenRefresh(async (refreshedToken: string) => {
+      if (typeof refreshedToken === 'string' && refreshedToken.length >= 80) {
+        useNotificationStore.setState({ nativePushToken: refreshedToken });
+        const authUser = useAuthStore.getState().user;
+        const finalExpo = useNotificationStore.getState().expoPushToken;
+        if (authUser?.uid || authUser?.phone) {
+          fetch(API_ENDPOINTS.registerPushToken, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              uid: authUser?.uid || undefined,
+              phone: authUser?.phone || undefined,
+              name: authUser?.name || undefined,
+              expoPushToken: finalExpo || undefined,
+              nativeToken: refreshedToken,
+              platform: Platform.OS === 'android' ? 'android' : 'ios',
+              deviceName: Device.modelName || Device.deviceName || Platform.OS,
+            }),
+          }).catch(() => {});
+        }
+      }
+    });
+
+    messaging().onMessage(async () => {
+      if (isUserSignedIn()) {
+        useNotificationStore.getState().fetchNotifications();
+      }
+    });
+
+    fcmTokenRefreshConfigured = true;
+  } catch {
+    // Silently ignore if messaging is unavailable in current runtime
+  }
+}
+
 interface NotificationStoreState {
   notifications: AppNotificationItem[];
   categories: DynamicNotificationCategoryMeta[];
@@ -443,14 +484,38 @@ export const useNotificationStore = create<NotificationStoreState>((set, get) =>
           console.warn('[notifications] getExpoPushTokenAsync unavailable:', err);
         }
 
-        // 2. Obtain Native Device Push Token (FCM on Android, APNs on iOS)
-        try {
-          const devToken = await Notifications.getDevicePushTokenAsync();
-          if (typeof devToken?.data === 'string') {
-            nativeToken = devToken.data;
+        setupFcmTokenRefreshListener();
+
+        // 2. Obtain Native Device Push Token
+        // On iOS: Notifications.getDevicePushTokenAsync() yields Apple's raw 64-char APNs hex token,
+        // which cannot be sent to directly via Firebase Admin SDK.
+        // We use @react-native-firebase/messaging to retrieve the genuine FCM registration token (~140+ chars).
+        if (Platform.OS === 'ios') {
+          try {
+            const messaging = require('@react-native-firebase/messaging').default;
+            const isRegistered = messaging().isDeviceRegisteredForRemoteMessages;
+            if (!isRegistered) {
+              await messaging().registerDeviceForRemoteMessages();
+            }
+            const fcmToken = await messaging().getToken();
+            if (typeof fcmToken === 'string' && fcmToken.length >= 80) {
+              nativeToken = fcmToken;
+            }
+          } catch (err) {
+            console.warn('[notifications] iOS FCM messaging().getToken error:', err);
           }
-        } catch (err) {
-          console.warn('[notifications] getDevicePushTokenAsync unavailable:', err);
+        }
+
+        // Fallback for Android (which returns FCM token via Expo) or if Firebase is not linked
+        if (!nativeToken) {
+          try {
+            const devToken = await Notifications.getDevicePushTokenAsync();
+            if (typeof devToken?.data === 'string') {
+              nativeToken = devToken.data;
+            }
+          } catch (err) {
+            console.warn('[notifications] getDevicePushTokenAsync unavailable:', err);
+          }
         }
       }
 
